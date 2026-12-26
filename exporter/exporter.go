@@ -157,7 +157,7 @@ func (e Exporter) writeZIP(ctx context.Context, threads []grok.Thread, outDir st
 		if err := zipText(zipWriter, prefix+title+".md", RenderMarkdown(thread, media.replacements)); err != nil {
 			return Result{}, err
 		}
-		if err := zipJSON(zipWriter, prefix+title+".json", thread, false); err != nil {
+		if err := zipJSON(zipWriter, prefix+title+".json", thread, false, media.replacements); err != nil {
 			return Result{}, err
 		}
 		for _, item := range media.items {
@@ -197,7 +197,7 @@ func (e Exporter) writeDirectory(ctx context.Context, thread grok.Thread, direct
 			suffix = ".raw.json"
 		}
 		target := filepath.Join(directory, base+suffix)
-		if err := writeThreadJSON(target, thread, format == RawJSON); err != nil {
+		if err := writeThreadJSON(target, thread, format == RawJSON, media.replacements); err != nil {
 			return nil, nil, err
 		}
 		paths = append(paths, target)
@@ -256,12 +256,109 @@ func (e Exporter) downloadMedia(ctx context.Context, responses []json.RawMessage
 				warnings = append(warnings, fmt.Sprintf("could not download media %s: %v", redactURL(assetURL), readErr))
 				continue
 			}
-			filename := fmt.Sprintf("%03d-%s%s", len(result.items)+1, SafeName(fileStem(assetURL)), extension(response.Header.Get("Content-Type"), assetURL))
+			filename := mediaFilename(len(result.items)+1, response.Header.Get("Content-Disposition"), response.Header.Get("Content-Type"), assetURL)
 			result.items = append(result.items, mediaItem{filename, data})
 			result.replacements[assetURL] = "media/" + filename
 		}
 	}
+	for _, raw := range responses {
+		if ctx.Err() != nil {
+			break
+		}
+		for _, art := range inlineArtifacts(raw) {
+			if ctx.Err() != nil {
+				return result, warnings
+			}
+			if art.Content == "" {
+				continue
+			}
+			if len(art.Content) > 64<<20 {
+				warnings = append(warnings, fmt.Sprintf("could not write artifact %q: artifact exceeds 64 MiB limit", defaultString(art.Title, art.ID)))
+				continue
+			}
+			filename := artifactFilename(len(result.items)+1, art)
+			result.items = append(result.items, mediaItem{filename, []byte(art.Content)})
+			if art.Ref != "" {
+				result.replacements[art.Ref] = "media/" + filename
+			}
+		}
+	}
 	return result, warnings
+}
+
+type responseArtifact struct {
+	Ref      string `json:"ref"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Kind     string `json:"kind"`
+	Filename string `json:"filename"`
+	MimeType string `json:"mimeType"`
+	Content  string `json:"content"`
+}
+
+func inlineArtifacts(raw json.RawMessage) []responseArtifact {
+	var wrapper struct {
+		Artifacts []responseArtifact `json:"artifacts"`
+	}
+	if json.Unmarshal(raw, &wrapper) != nil {
+		return nil
+	}
+	return wrapper.Artifacts
+}
+
+func mediaFilename(index int, contentDisposition, contentType, assetURL string) string {
+	rawName := ""
+	if contentDisposition != "" {
+		if _, params, err := mime.ParseMediaType(contentDisposition); err == nil {
+			rawName = params["filename"]
+		}
+	}
+	if rawName == "" {
+		if parsed, err := url.Parse(assetURL); err == nil {
+			rawName = parsed.Query().Get("filename")
+		}
+	}
+	if rawName == "" {
+		if parsed, err := url.Parse(assetURL); err == nil {
+			rawName = filepath.Base(parsed.Path)
+		}
+	}
+	rawName = filepath.Base(strings.ReplaceAll(rawName, "\\", "/"))
+	ext := filepath.Ext(rawName)
+	if !fileExtension.MatchString(ext) {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(rawName, ext)
+	if stem == "" || stem == "." || stem == "/" {
+		stem = "asset"
+	}
+	if ext == "" {
+		ext = extension(contentType, assetURL)
+	}
+	return fmt.Sprintf("%03d-%s%s", index, SafeName(stem), ext)
+}
+
+func artifactFilename(index int, art responseArtifact) string {
+	rawName := strings.TrimSpace(art.Filename)
+	rawName = filepath.Base(strings.ReplaceAll(rawName, "\\", "/"))
+	ext := filepath.Ext(rawName)
+	if !fileExtension.MatchString(ext) {
+		ext = ""
+	}
+	stem := ""
+	if rawName != "" && rawName != "." && rawName != "/" {
+		stem = strings.TrimSuffix(rawName, ext)
+	}
+	if stem == "" {
+		stem = defaultString(art.Title, defaultString(art.ID, "artifact"))
+	}
+	if ext == "" {
+		ext = extension(art.MimeType, art.Filename)
+	}
+	if ext == "" {
+		ext = ".md"
+	}
+	return fmt.Sprintf("%03d-%s%s", index, SafeName(stem), ext)
 }
 
 func RenderMarkdown(thread grok.Thread, replacements map[string]string) string {
@@ -269,10 +366,17 @@ func RenderMarkdown(thread grok.Thread, replacements map[string]string) string {
 	lines := []string{"---", "id: " + quote(conversation.ID), "title: " + quote(conversation.Title), "created_at: " + quote(conversation.CreatedAt), "updated_at: " + quote(conversation.UpdatedAt), "---", "", "# " + conversation.Title, ""}
 	responses := append([]json.RawMessage(nil), thread.Responses...)
 	sortResponses(responses)
+	replacementKeys := make([]string, 0, len(replacements))
+	for remote := range replacements {
+		replacementKeys = append(replacementKeys, remote)
+	}
+	sort.Slice(replacementKeys, func(i, j int) bool {
+		return len(replacementKeys[i]) > len(replacementKeys[j])
+	})
 	for _, raw := range responses {
 		author, id, parent, body := responseFields(raw)
-		for remote, local := range replacements {
-			body = strings.ReplaceAll(body, remote, local)
+		for _, remote := range replacementKeys {
+			body = strings.ReplaceAll(body, remote, replacements[remote])
 		}
 		body = strings.TrimSpace(body)
 		if body == "" {
@@ -427,9 +531,9 @@ func defaultString(value, fallback string) string {
 }
 func quote(value string) string { encoded, _ := json.Marshal(value); return string(encoded) }
 
-func writeThreadJSON(target string, thread grok.Thread, raw bool) error {
+func writeThreadJSON(target string, thread grok.Thread, raw bool, replacements map[string]string) error {
 	var buffer bytes.Buffer
-	if err := encodeThread(&buffer, thread, raw); err != nil {
+	if err := encodeThread(&buffer, thread, raw, replacements); err != nil {
 		return err
 	}
 	return os.WriteFile(target, buffer.Bytes(), 0600)
@@ -437,9 +541,9 @@ func writeThreadJSON(target string, thread grok.Thread, raw bool) error {
 func zipText(writer *zip.Writer, name, value string) error {
 	return zipBytes(writer, name, []byte(value))
 }
-func zipJSON(writer *zip.Writer, name string, thread grok.Thread, raw bool) error {
+func zipJSON(writer *zip.Writer, name string, thread grok.Thread, raw bool, replacements map[string]string) error {
 	var buffer bytes.Buffer
-	if err := encodeThread(&buffer, thread, raw); err != nil {
+	if err := encodeThread(&buffer, thread, raw, replacements); err != nil {
 		return err
 	}
 	return zipBytes(writer, name, buffer.Bytes())
@@ -452,9 +556,9 @@ func zipBytes(writer *zip.Writer, name string, data []byte) error {
 	_, err = destination.Write(data)
 	return err
 }
-func encodeThread(writer io.Writer, thread grok.Thread, raw bool) error {
+func encodeThread(writer io.Writer, thread grok.Thread, raw bool, replacements map[string]string) error {
 	if !raw {
-		return encodeNormalizedThread(writer, thread)
+		return encodeNormalizedThread(writer, thread, replacements)
 	}
 	conversation := thread.Conversation.Raw
 	if len(conversation) == 0 {
@@ -490,17 +594,27 @@ type normalizedThread struct {
 	Responses    []normalizedResponse     `json:"responses"`
 }
 
-type normalizedResponse struct {
-	Provider         string   `json:"provider"`
-	ResponseID       string   `json:"responseId"`
-	ParentResponseID string   `json:"parentResponseId,omitempty"`
-	Sender           string   `json:"sender"`
-	Message          string   `json:"message"`
-	CreateTime       string   `json:"createTime,omitempty"`
-	AssetURLs        []string `json:"assetUrls,omitempty"`
+type normalizedArtifact struct {
+	ID       string `json:"id,omitempty"`
+	Title    string `json:"title"`
+	Kind     string `json:"kind,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Path     string `json:"path,omitempty"`
 }
 
-func encodeNormalizedThread(writer io.Writer, thread grok.Thread) error {
+type normalizedResponse struct {
+	Provider         string               `json:"provider"`
+	ResponseID       string               `json:"responseId"`
+	ParentResponseID string               `json:"parentResponseId,omitempty"`
+	Sender           string               `json:"sender"`
+	Message          string               `json:"message"`
+	CreateTime       string               `json:"createTime,omitempty"`
+	AssetURLs        []string             `json:"assetUrls,omitempty"`
+	Artifacts        []normalizedArtifact `json:"artifacts,omitempty"`
+}
+
+func encodeNormalizedThread(writer io.Writer, thread grok.Thread, replacements map[string]string) error {
 	provider := thread.Conversation.Provider
 	if provider == "" {
 		provider = "grok"
@@ -517,6 +631,17 @@ func encodeNormalizedThread(writer io.Writer, thread grok.Thread) error {
 		if json.Unmarshal(raw, &object) == nil {
 			responseProvider = defaultString(stringAt(object, "provider"), provider)
 		}
+		var normArtifacts []normalizedArtifact
+		for _, art := range inlineArtifacts(raw) {
+			normArtifacts = append(normArtifacts, normalizedArtifact{
+				ID:       art.ID,
+				Title:    art.Title,
+				Kind:     art.Kind,
+				Filename: art.Filename,
+				MimeType: art.MimeType,
+				Path:     replacements[art.Ref],
+			})
+		}
 		normalized.Responses = append(normalized.Responses, normalizedResponse{
 			Provider:         responseProvider,
 			ResponseID:       id,
@@ -525,6 +650,7 @@ func encodeNormalizedThread(writer io.Writer, thread grok.Thread) error {
 			Message:          message,
 			CreateTime:       responseTime(raw),
 			AssetURLs:        uniqueStrings(MediaURLs(raw)),
+			Artifacts:        normArtifacts,
 		})
 	}
 	encoder := json.NewEncoder(writer)
@@ -588,8 +714,34 @@ func extension(contentType, source string) string {
 			return ".webp"
 		case "image/gif":
 			return ".gif"
+		case "image/svg+xml":
+			return ".svg"
 		case "video/mp4":
 			return ".mp4"
+		case "video/webm":
+			return ".webm"
+		case "audio/mpeg":
+			return ".mp3"
+		case "audio/mp4":
+			return ".m4a"
+		case "audio/wav", "audio/x-wav":
+			return ".wav"
+		case "audio/ogg":
+			return ".ogg"
+		case "audio/webm":
+			return ".webm"
+		case "application/pdf":
+			return ".pdf"
+		case "text/markdown":
+			return ".md"
+		case "text/plain":
+			return ".txt"
+		case "text/html":
+			return ".html"
+		case "text/csv":
+			return ".csv"
+		case "application/json":
+			return ".json"
 		}
 	}
 	ext := filepath.Ext(fileStem(source))

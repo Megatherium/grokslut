@@ -373,4 +373,147 @@ func TestCanceledZIPRemovesPartialArchive(t *testing.T) {
 	}
 }
 
+type headerMediaClient struct {
+	thread  grok.Thread
+	headers map[string]http.Header
+}
+
+func (c headerMediaClient) LoadConversationProgress(string, grok.LoadProgress) (grok.Thread, error) {
+	return c.thread, nil
+}
+func (c headerMediaClient) GetMedia(assetURL string) (*http.Response, error) {
+	header := c.headers[assetURL]
+	if header == nil {
+		header = make(http.Header)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader("payload")),
+	}, nil
+}
+
+func TestExportsInlineArtifactsAndRewritesRefsAndJSON(t *testing.T) {
+	canvasRaw, _ := json.Marshal(map[string]any{
+		"provider":   "gemini",
+		"responseId": "rc1",
+		"sender":     "assistant",
+		"message":    "See [ROI Report](artifact://rc1/1) and [Widget](artifact://rc1/2)",
+		"createTime": "2026-01-01T00:00:01Z",
+		"artifacts": []map[string]any{
+			{"ref": "artifact://rc1/1", "id": "c_1", "title": "ROI Report", "kind": "canvas", "filename": "ROI Report.md", "mimeType": "text/markdown", "content": "# ROI\n\nBody"},
+			{"ref": "artifact://rc1/2", "id": "im_1", "title": "Widget", "kind": "html", "filename": "../../Widget.html", "mimeType": "text/html", "content": "<!DOCTYPE html><html></html>"},
+		},
+	})
+	thread := grok.Thread{
+		Conversation: grok.ConversationSummary{Provider: "gemini", ID: "c1", Title: "Artifacts"},
+		Responses:    []json.RawMessage{canvasRaw},
+	}
+	exp := exporter.Exporter{Client: staticHistoryClient{thread: thread}}
+
+	// Markdown export writes files to media/ and rewrites artifact:// refs.
+	mdResult, err := exp.Export([]string{"c1"}, exporter.Markdown, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mdResult.Paths) != 3 || len(mdResult.Warnings) != 0 {
+		t.Fatalf("unexpected markdown export result: %#v", mdResult)
+	}
+	mdBytes, err := os.ReadFile(mdResult.Paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(mdBytes)
+	if strings.Contains(md, "artifact://") || !strings.Contains(md, "media/001-ROI_Report.md") || !strings.Contains(md, "media/002-Widget.html") {
+		t.Fatalf("artifact links not rewritten in Markdown:\n%s", md)
+	}
+
+	// ZIP export includes .md, normalized .json (with path, without raw content), and media/ artifacts.
+	zipResult, err := exp.Export([]string{"c1"}, exporter.ZIP, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := zip.OpenReader(zipResult.Paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	entries := map[string]string{}
+	for _, f := range reader.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[f.Name] = string(b)
+	}
+	for _, want := range []string{"Artifacts/Artifacts.md", "Artifacts/Artifacts.json", "Artifacts/media/001-ROI_Report.md", "Artifacts/media/002-Widget.html"} {
+		if _, ok := entries[want]; !ok {
+			t.Fatalf("ZIP missing %q; entries=%#v", want, entries)
+		}
+	}
+	if !strings.Contains(entries["Artifacts/Artifacts.json"], `"path": "media/001-ROI_Report.md"`) {
+		t.Fatalf("normalized JSON missing artifact path:\n%s", entries["Artifacts/Artifacts.json"])
+	}
+	if strings.Contains(entries["Artifacts/Artifacts.json"], "<!DOCTYPE html>") {
+		t.Fatalf("normalized JSON leaked inline artifact content:\n%s", entries["Artifacts/Artifacts.json"])
+	}
+}
+
+func TestMediaFilenameUsesContentDispositionAndQueryParam(t *testing.T) {
+	audioURL := "https://contribution.usercontent.google.com/download?c=1&filename=ignored.bin"
+	mdURL := "https://contribution.usercontent.google.com/download?c=2&filename=res.md"
+	raw, _ := json.Marshal(map[string]any{
+		"responseId": "r1",
+		"sender":     "assistant",
+		"message":    audioURL + " " + mdURL,
+		"assetUrls":  []string{audioURL, mdURL},
+	})
+	client := headerMediaClient{
+		thread: grok.Thread{
+			Conversation: grok.ConversationSummary{Provider: "gemini", ID: "c1", Title: "Files"},
+			Responses:    []json.RawMessage{raw},
+		},
+		headers: map[string]http.Header{
+			audioURL: {"Content-Disposition": {`attachment; filename="../../overview.mp3"`}, "Content-Type": {"audio/mpeg"}},
+			mdURL:    {"Content-Type": {"application/octet-stream"}},
+		},
+	}
+	result, err := (exporter.Exporter{Client: client}).Export([]string{"c1"}, exporter.Markdown, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(result.Paths, "\n")
+	if !strings.Contains(joined, "media/001-overview.mp3") || !strings.Contains(joined, "media/002-res.md") {
+		t.Fatalf("unexpected media filenames: %s", joined)
+	}
+}
+
+func TestOversizedInlineArtifactSkippedWithWarning(t *testing.T) {
+	big := strings.Repeat("x", (64<<20)+1)
+	raw, _ := json.Marshal(map[string]any{
+		"responseId": "r1",
+		"sender":     "assistant",
+		"message":    "body",
+		"artifacts":  []map[string]any{{"ref": "artifact://r1/1", "title": "Huge", "filename": "huge.md", "content": big}},
+	})
+	result, err := (exporter.Exporter{Client: staticHistoryClient{thread: grok.Thread{
+		Conversation: grok.ConversationSummary{ID: "c1", Title: "Huge"},
+		Responses:    []json.RawMessage{raw},
+	}}}).Export([]string{"c1"}, exporter.Markdown, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "exceeds 64 MiB") {
+		t.Fatalf("expected oversized warning, got %#v", result.Warnings)
+	}
+	if len(result.Paths) != 1 {
+		t.Fatalf("oversized artifact was written: %#v", result.Paths)
+	}
+}
+
 func TestMain(m *testing.M) { os.Exit(m.Run()) }
