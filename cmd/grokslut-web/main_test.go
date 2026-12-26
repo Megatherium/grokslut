@@ -241,3 +241,22 @@ func TestExportEndpointWritesToCustomOutDirAndRejectsEscape(t *testing.T) {
 		t.Fatalf("tilde outDir file missing: %v", err)
 	}
 }
+
+func TestUnauthenticatedGeminiConversationsReturnsGeminiError(t *testing.T) {
+	a := &app{clients: map[string]providerClient{}, conversationCache: map[string][]project{}}
+	response := httptest.NewRecorder()
+	a.conversations(response, httptest.NewRequest(http.MethodGet, "/api/conversations?provider=gemini", nil))
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", response.Code)
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	msg := strings.ToLower(payload.Error)
+	if !strings.Contains(msg, "gemini") || strings.Contains(msg, "grok") {
+		t.Fatalf("unexpected gemini auth error: %q", payload.Error)
+	}
+}

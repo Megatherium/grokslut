@@ -29,7 +29,17 @@ const (
 	conversationPageSize = 100
 )
 
-var ErrAuthExpired = grok.ErrAuthExpired
+type authExpiredError struct{}
+
+func (authExpiredError) Error() string {
+	return "gemini session expired or was rejected; sign in again and refresh the session"
+}
+
+func (authExpiredError) Unwrap() error {
+	return grok.ErrAuthExpired
+}
+
+var ErrAuthExpired error = authExpiredError{}
 var errInvalidBatchPayload = errors.New("invalid Gemini batch payload")
 
 type Client struct {

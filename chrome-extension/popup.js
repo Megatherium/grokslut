@@ -44,7 +44,14 @@ async function sync(provider) {
       }),
     });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `Exporter returned HTTP ${response.status}`);
+    if (!response.ok) {
+      if (response.status === 401 && isGemini && !cookies.some((cookie) => cookie.name === "SID")) {
+        throw new Error(
+          "Google's SID cookie was not returned by the extension. Reload the grokslut extension in chrome://extensions so updated Google host permissions apply, then try again.",
+        );
+      }
+      throw new Error(result.error || `Exporter returned HTTP ${response.status}`);
+    }
     await chrome.storage.session.remove([headerKey, `${headerKey}CapturedAt`]);
     status.textContent = `${label} connected. Open the exporter to browse your conversations.`;
   } catch (error) {

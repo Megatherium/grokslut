@@ -195,7 +195,7 @@ func (a *app) conversations(writer http.ResponseWriter, request *http.Request) {
 	provider := requestedProvider(request)
 	client := a.getClient(provider)
 	if client == nil {
-		writeError(writer, http.StatusUnauthorized, grok.ErrAuthExpired)
+		writeError(writer, http.StatusUnauthorized, authExpiredError(provider))
 		return
 	}
 	if request.URL.Query().Get("refresh") != "1" {
@@ -241,9 +241,10 @@ func (a *app) export(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusBadRequest, errors.New("select at least one conversation"))
 		return
 	}
-	client := a.getClient(normalizeProvider(input.Provider))
+	provider := normalizeProvider(input.Provider)
+	client := a.getClient(provider)
 	if client == nil {
-		writeError(writer, http.StatusUnauthorized, grok.ErrAuthExpired)
+		writeError(writer, http.StatusUnauthorized, authExpiredError(provider))
 		return
 	}
 	targetDir, err := a.resolveExportDir(input.OutDir)
@@ -277,9 +278,10 @@ func (a *app) exportStream(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusBadRequest, errors.New("select at least one conversation"))
 		return
 	}
-	client := a.getClient(normalizeProvider(input.Provider))
+	provider := normalizeProvider(input.Provider)
+	client := a.getClient(provider)
 	if client == nil {
-		writeError(writer, http.StatusUnauthorized, grok.ErrAuthExpired)
+		writeError(writer, http.StatusUnauthorized, authExpiredError(provider))
 		return
 	}
 
@@ -458,6 +460,12 @@ func isLoopback(address string) bool {
 	}
 	ip := net.ParseIP(host)
 	return strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback()
+}
+func authExpiredError(provider string) error {
+	if normalizeProvider(provider) == "gemini" {
+		return gemini.ErrAuthExpired
+	}
+	return grok.ErrAuthExpired
 }
 func writeClientError(writer http.ResponseWriter, err error) {
 	if errors.Is(err, grok.ErrAuthExpired) {

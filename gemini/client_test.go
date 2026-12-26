@@ -2,6 +2,7 @@ package gemini_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -86,6 +87,19 @@ func TestMissingGeminiBootstrapTokensIsAuthFailure(t *testing.T) {
 	defer server.Close()
 	if err := fixtureClient(t, server.URL).Verify(); err != gemini.ErrAuthExpired {
 		t.Fatalf("expected auth error, got %v", err)
+	}
+}
+
+func TestGeminiAuthExpiredErrorMessageAndUnwrap(t *testing.T) {
+	if !errors.Is(gemini.ErrAuthExpired, grok.ErrAuthExpired) {
+		t.Fatal("expected gemini.ErrAuthExpired to match grok.ErrAuthExpired via errors.Is")
+	}
+	msg := strings.ToLower(gemini.ErrAuthExpired.Error())
+	if !strings.Contains(msg, "gemini") {
+		t.Fatalf("expected gemini in error message, got %q", gemini.ErrAuthExpired.Error())
+	}
+	if strings.Contains(msg, "grok") {
+		t.Fatalf("expected no grok in gemini error message, got %q", gemini.ErrAuthExpired.Error())
 	}
 }
 

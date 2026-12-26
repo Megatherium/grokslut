@@ -6,10 +6,10 @@
   "description": "Sends your current Grok or Gemini browser session to the local grokslut exporter and manages queued downloads.",
   "permissions": ["alarms", "cookies", "storage", "webRequest"],
   "host_permissions": [
-    "https://grok.com/*",
-    "https://*.grok.com/*",
-    "https://gemini.google.com/*",
-    "https://*.google.com/*",
+    "*://grok.com/*",
+    "*://*.grok.com/*",
+    "*://gemini.google.com/*",
+    "*://*.google.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
