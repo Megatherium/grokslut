@@ -59,13 +59,6 @@ func run(args []string) error {
 			return fmt.Errorf("resolve default session path: %w", err)
 		}
 	}
-	if *baseURL == "" {
-		if *provider == "gemini" {
-			*baseURL = "https://gemini.google.com"
-		} else {
-			*baseURL = "https://grok.com"
-		}
-	}
 	session, err := auth.FromFile(*sessionPath)
 	if err != nil {
 		return err

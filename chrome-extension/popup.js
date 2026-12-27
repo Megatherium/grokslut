@@ -6,15 +6,19 @@ const queueList = document.querySelector("#queue-list");
 const togglePauseBtn = document.querySelector("#toggle-pause");
 const clearQueueBtn = document.querySelector("#clear-queue");
 const appURL = "http://127.0.0.1:8787";
+const providers = {
+  grok: { label: "Grok", url: "https://grok.com/", headerKey: "grokHeaders", authCookies: ["sso", "sso-rw"] },
+  gemini: { label: "Gemini", url: "https://gemini.google.com/", headerKey: "geminiHeaders", authCookies: ["__Secure-1PSID", "__Secure-3PSID"] },
+};
 
 let currentState = null;
 
 document.querySelector("#grok").addEventListener("click", () => {
-  chrome.tabs.create({ url: "https://grok.com/" });
+  chrome.tabs.create({ url: providers.grok.url });
 });
 
 document.querySelector("#gemini").addEventListener("click", () => {
-  chrome.tabs.create({ url: "https://gemini.google.com/" });
+  chrome.tabs.create({ url: providers.gemini.url });
 });
 
 document.querySelector("#app").addEventListener("click", () => {
@@ -22,38 +26,34 @@ document.querySelector("#app").addEventListener("click", () => {
 });
 
 async function sync(provider) {
-  const isGemini = provider === "gemini";
-  const label = isGemini ? "Gemini" : "Grok";
-  status.textContent = `Reading the current ${label} session…`;
+  const cfg = providers[provider];
+  status.textContent = `Reading the current ${cfg.label} session…`;
   try {
-    const cookies = await chrome.cookies.getAll({ url: isGemini ? "https://gemini.google.com/" : "https://grok.com/" });
-    const signedIn = isGemini
-      ? cookies.some((cookie) => cookie.name === "__Secure-1PSID" || cookie.name === "__Secure-3PSID")
-      : cookies.some((cookie) => cookie.name === "sso" || cookie.name === "sso-rw");
+    const cookies = await chrome.cookies.getAll({ url: cfg.url });
+    const signedIn = cookies.some((cookie) => cfg.authCookies.includes(cookie.name));
     if (!signedIn) {
-      throw new Error(`No signed-in ${label} session found. Open ${label}, sign in, and try again.`);
+      throw new Error(`No signed-in ${cfg.label} session found. Open ${cfg.label}, sign in, and try again.`);
     }
-    const headerKey = isGemini ? "geminiHeaders" : "grokHeaders";
-    const stored = await chrome.storage.session.get(headerKey);
+    const stored = await chrome.storage.session.get(cfg.headerKey);
     const response = await fetch(`${appURL}/api/session/${provider}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         cookies: cookies.map(({ name, value, domain }) => ({ name, value, domain })),
-        headers: stored[headerKey] || {},
+        headers: stored[cfg.headerKey] || {},
       }),
     });
     const result = await response.json();
     if (!response.ok) {
-      if (response.status === 401 && isGemini && !cookies.some((cookie) => cookie.name === "SID")) {
+      if (response.status === 401 && provider === "gemini" && !cookies.some((cookie) => cookie.name === "SID")) {
         throw new Error(
           "Google's SID cookie was not returned by the extension. Reload the grokslut extension in chrome://extensions so updated Google host permissions apply, then try again.",
         );
       }
       throw new Error(result.error || `Exporter returned HTTP ${response.status}`);
     }
-    await chrome.storage.session.remove([headerKey, `${headerKey}CapturedAt`]);
-    status.textContent = `${label} connected. Open the exporter to browse your conversations.`;
+    await chrome.storage.session.remove([cfg.headerKey, `${cfg.headerKey}CapturedAt`]);
+    status.textContent = `${cfg.label} connected. Open the exporter to browse your conversations.`;
   } catch (error) {
     status.textContent = error.message.includes("Failed to fetch")
       ? "The exporter is not running. Start grokslut-web, then try again."
@@ -68,6 +68,11 @@ function renderDirStatus(dir) {
   dirStatus.textContent = dir
     ? `Saving directly to: ${dir}`
     : "Saving to default exporter directory (exports/)";
+}
+
+async function sendQueueAction(message) {
+  const resp = await chrome.runtime.sendMessage(message);
+  if (resp?.state) renderQueue(resp.state);
 }
 
 function makeQueueRow(item, kind) {
@@ -100,17 +105,11 @@ function makeQueueRow(item, kind) {
   if (kind === "active") {
     btn.textContent = "Cancel";
     btn.title = "Cancel current download";
-    btn.addEventListener("click", async () => {
-      const resp = await chrome.runtime.sendMessage({ type: "cancelActiveItem" });
-      if (resp?.state) renderQueue(resp.state);
-    });
+    btn.addEventListener("click", () => sendQueueAction({ type: "cancelActiveItem" }));
   } else {
     btn.textContent = "×";
     btn.title = "Remove from queue";
-    btn.addEventListener("click", async () => {
-      const resp = await chrome.runtime.sendMessage({ type: "removeQueueItem", queueId: item.queueId });
-      if (resp?.state) renderQueue(resp.state);
-    });
+    btn.addEventListener("click", () => sendQueueAction({ type: "removeQueueItem", queueId: item.queueId }));
   }
   row.append(btn);
   return row;
@@ -202,16 +201,11 @@ document.querySelector("#queue-downloads").addEventListener("click", async () =>
   }
 });
 
-togglePauseBtn.addEventListener("click", async () => {
-  const type = currentState?.paused ? "resumeQueue" : "pauseQueue";
-  const resp = await chrome.runtime.sendMessage({ type });
-  if (resp?.state) renderQueue(resp.state);
+togglePauseBtn.addEventListener("click", () => {
+  sendQueueAction({ type: currentState?.paused ? "resumeQueue" : "pauseQueue" });
 });
 
-clearQueueBtn.addEventListener("click", async () => {
-  const resp = await chrome.runtime.sendMessage({ type: "clearQueue" });
-  if (resp?.state) renderQueue(resp.state);
-});
+clearQueueBtn.addEventListener("click", () => sendQueueAction({ type: "clearQueue" }));
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "queueState" && message.state) {

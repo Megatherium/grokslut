@@ -47,10 +47,7 @@ func ListConversations(pageSize int, cursor string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(struct {
-		Conversations []grok.ConversationSummary `json:"conversations"`
-		NextCursor    string                     `json:"nextCursor"`
-	}{result.Conversations, result.NextCursor})
+	data, err := json.Marshal(result)
 	return string(data), err
 }
 

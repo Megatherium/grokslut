@@ -232,15 +232,18 @@ func (c *Client) LoadConversationProgressContext(ctx context.Context, id string,
 	if err := load(responseIDs); err != nil {
 		return Thread{}, err
 	}
-	for {
-		var missing []string
+	missingParents := func(skipAttempted bool) []string {
+		var ids []string
 		for _, response := range thread.Responses {
 			parentID := responseString(response, "parentResponseId", "parentId", "parent_id")
-			if parentID != "" && !loaded[parentID] && !attempted[parentID] {
-				missing = append(missing, parentID)
+			if parentID != "" && !loaded[parentID] && (!skipAttempted || !attempted[parentID]) {
+				ids = append(ids, parentID)
 			}
 		}
-		missing = unique(missing)
+		return unique(ids)
+	}
+	for {
+		missing := missingParents(true)
 		if len(missing) == 0 {
 			break
 		}
@@ -250,14 +253,7 @@ func (c *Client) LoadConversationProgressContext(ctx context.Context, id string,
 			return Thread{}, err
 		}
 	}
-	var unresolved []string
-	for _, response := range thread.Responses {
-		parentID := responseString(response, "parentResponseId", "parentId", "parent_id")
-		if parentID != "" && !loaded[parentID] {
-			unresolved = append(unresolved, parentID)
-		}
-	}
-	if unresolved = unique(unresolved); len(unresolved) > 0 {
+	if unresolved := missingParents(false); len(unresolved) > 0 {
 		return Thread{}, fmt.Errorf("grok did not return %d referenced ancestor response(s)", len(unresolved))
 	}
 	return thread, nil
@@ -292,9 +288,7 @@ func (c *Client) GetMediaContext(ctx context.Context, assetURL string) (*http.Re
 		return nil, err
 	}
 	if sameOrigin(asset, c.BaseURL) {
-		for key, values := range c.Headers {
-			req.Header[key] = append([]string(nil), values...)
-		}
+		copyHeaders(req.Header, c.Headers)
 	}
 	response, err := c.HTTP.Do(req)
 	if err != nil {
@@ -338,6 +332,19 @@ func stripSessionHeaders(destination, session http.Header) {
 	}
 }
 
+func copyHeaders(dst, src http.Header) {
+	for key, values := range src {
+		dst[key] = append([]string(nil), values...)
+	}
+}
+
+func readResponseLimited(response *http.Response, limit int64, label string) ([]byte, error) {
+	if response.ContentLength > limit {
+		return nil, fmt.Errorf("%s exceeds %d MiB limit", label, limit>>20)
+	}
+	return readLimited(response.Body, limit, label)
+}
+
 func (c *Client) requestContext(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	endpoint, err := c.BaseURL.Parse(path)
 	if err != nil {
@@ -348,9 +355,7 @@ func (c *Client) requestContext(ctx context.Context, method, path string, body [
 		if err != nil {
 			return nil, err
 		}
-		for key, values := range c.Headers {
-			req.Header[key] = append([]string(nil), values...)
-		}
+		copyHeaders(req.Header, c.Headers)
 		req.Header.Set("Accept", "application/json")
 		if len(body) > 0 {
 			req.Header.Set("Content-Type", "application/json")
@@ -361,11 +366,7 @@ func (c *Client) requestContext(ctx context.Context, method, path string, body [
 				_ = response.Body.Close()
 				return nil, ErrAuthExpired
 			}
-			if response.ContentLength > 16<<20 {
-				_ = response.Body.Close()
-				return nil, fmt.Errorf("grok response exceeds 16 MiB limit")
-			}
-			data, readErr := readLimited(response.Body, 16<<20, "grok response")
+			data, readErr := readResponseLimited(response, 16<<20, "grok response")
 			_ = response.Body.Close()
 			if readErr != nil {
 				return nil, readErr
@@ -428,6 +429,7 @@ func decodeList(raw []byte) (ListResult, error) {
 	}
 	return ListResult{Conversations: conversations, NextCursor: firstString(payload, "nextCursor", "nextPageToken", "cursor"), Raw: raw}, nil
 }
+
 func responseArray(raw []byte) ([]json.RawMessage, error) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) == nil {
@@ -436,6 +438,7 @@ func responseArray(raw []byte) ([]json.RawMessage, error) {
 	var result []json.RawMessage
 	return result, json.Unmarshal(raw, &result)
 }
+
 func normalizeConversation(raw json.RawMessage) ConversationSummary {
 	var object map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &object)
@@ -451,6 +454,7 @@ func normalizeConversation(raw json.RawMessage) ConversationSummary {
 	}
 	return ConversationSummary{ID: firstString(object, "id", "conversationId", "conversation_id"), Title: defaultString(firstString(object, "title", "name"), "Untitled conversation"), CreatedAt: firstString(object, "createdAt", "created_at"), UpdatedAt: firstString(object, "updatedAt", "updated_at"), Preview: firstString(object, "preview", "lastMessagePreview"), ProjectID: projectID, ProjectTitle: projectTitle, Raw: raw}
 }
+
 func conversationFromNodes(raw []byte, id string) ConversationSummary {
 	var payload map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &payload)
@@ -489,6 +493,7 @@ func mergeConversationSummary(primary, cached ConversationSummary) ConversationS
 	}
 	return primary
 }
+
 func firstArray(object map[string]json.RawMessage, keys ...string) []json.RawMessage {
 	for _, key := range keys {
 		var values []json.RawMessage
@@ -498,6 +503,7 @@ func firstArray(object map[string]json.RawMessage, keys ...string) []json.RawMes
 	}
 	return nil
 }
+
 func firstString(object map[string]json.RawMessage, keys ...string) string {
 	for _, key := range keys {
 		var result string
@@ -507,39 +513,35 @@ func firstString(object map[string]json.RawMessage, keys ...string) string {
 	}
 	return ""
 }
+
 func defaultString(value, fallback string) string {
 	if value == "" {
 		return fallback
 	}
 	return value
 }
+
 func retryable(status int) bool {
 	return status == 429 || status == 500 || status == 502 || status == 503 || status == 504
 }
+
 func retryAfter(response *http.Response, attempt int) time.Duration {
 	if seconds, err := strconv.Atoi(response.Header.Get("Retry-After")); err == nil && seconds >= 0 {
-		return minDuration(time.Duration(seconds)*time.Second, 30*time.Second)
+		return min(time.Duration(seconds)*time.Second, 30*time.Second)
 	}
 	return time.Duration(1<<attempt) * 500 * time.Millisecond
 }
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
-}
+
 func chunk(values []string, size int) [][]string {
 	var result [][]string
 	for len(values) > 0 {
-		n := size
-		if len(values) < n {
-			n = len(values)
-		}
+		n := min(size, len(values))
 		result = append(result, values[:n])
 		values = values[n:]
 	}
 	return result
 }
+
 func unique(values []string) []string {
 	seen := map[string]bool{}
 	var result []string
@@ -551,6 +553,7 @@ func unique(values []string) []string {
 	}
 	return result
 }
+
 func collectResponseIDs(raw []byte) []string {
 	var value any
 	if json.Unmarshal(raw, &value) != nil {

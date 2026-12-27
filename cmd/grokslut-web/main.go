@@ -227,24 +227,32 @@ func (a *app) conversations(writer http.ResponseWriter, request *http.Request) {
 	a.mu.Unlock()
 	writeJSON(writer, http.StatusOK, groups)
 }
-func (a *app) export(writer http.ResponseWriter, request *http.Request) {
+func (a *app) parseExportRequest(writer http.ResponseWriter, request *http.Request) (exportRequest, providerClient, bool) {
 	if !trustedOrigin(request) {
 		writeError(writer, http.StatusForbidden, errors.New("untrusted request origin"))
-		return
+		return exportRequest{}, nil, false
 	}
 	var input exportRequest
 	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 64<<10)).Decode(&input); err != nil {
 		writeError(writer, http.StatusBadRequest, err)
-		return
+		return exportRequest{}, nil, false
 	}
 	if len(input.IDs) == 0 {
 		writeError(writer, http.StatusBadRequest, errors.New("select at least one conversation"))
-		return
+		return exportRequest{}, nil, false
 	}
 	provider := normalizeProvider(input.Provider)
 	client := a.getClient(provider)
 	if client == nil {
 		writeError(writer, http.StatusUnauthorized, authExpiredError(provider))
+		return exportRequest{}, nil, false
+	}
+	return input, client, true
+}
+
+func (a *app) export(writer http.ResponseWriter, request *http.Request) {
+	input, client, ok := a.parseExportRequest(writer, request)
+	if !ok {
 		return
 	}
 	targetDir, err := a.resolveExportDir(input.OutDir)
@@ -265,23 +273,8 @@ func (a *app) export(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (a *app) exportStream(writer http.ResponseWriter, request *http.Request) {
-	if !trustedOrigin(request) {
-		writeError(writer, http.StatusForbidden, errors.New("untrusted request origin"))
-		return
-	}
-	var input exportRequest
-	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 64<<10)).Decode(&input); err != nil {
-		writeError(writer, http.StatusBadRequest, err)
-		return
-	}
-	if len(input.IDs) == 0 {
-		writeError(writer, http.StatusBadRequest, errors.New("select at least one conversation"))
-		return
-	}
-	provider := normalizeProvider(input.Provider)
-	client := a.getClient(provider)
-	if client == nil {
-		writeError(writer, http.StatusUnauthorized, authExpiredError(provider))
+	input, client, ok := a.parseExportRequest(writer, request)
+	if !ok {
 		return
 	}
 
@@ -302,7 +295,7 @@ func (a *app) exportStream(writer http.ResponseWriter, request *http.Request) {
 		send(map[string]any{"type": "error", "error": err.Error()})
 		return
 	}
-	if err := a.relativize(&result); err != nil {
+	if err := relativizeTo(a.exportDir, &result); err != nil {
 		send(map[string]any{"type": "error", "error": err.Error()})
 		return
 	}
@@ -337,29 +330,30 @@ func (a *app) resolveExportDir(raw string) (string, error) {
 		return cleaned, nil
 	}
 	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+	if escapesDir(cleaned) {
 		return "", errors.New("relative download dir cannot escape export root")
 	}
 	return filepath.Join(a.exportDir, cleaned), nil
 }
 
-func (a *app) relativize(result *exporter.Result) error {
-	return relativizeTo(a.exportDir, result)
+func escapesDir(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func relativizeTo(baseDir string, result *exporter.Result) error {
 	for index, item := range result.Paths {
 		relative, err := filepath.Rel(baseDir, item)
-		if err != nil || strings.HasPrefix(relative, "..") {
+		if err != nil || escapesDir(relative) {
 			return errors.New("invalid export path")
 		}
 		result.Paths[index] = filepath.ToSlash(relative)
 	}
 	return nil
 }
+
 func (a *app) files(writer http.ResponseWriter, request *http.Request) {
 	relative := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(request.URL.Path, "/files/")))
-	if relative == "." || filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+	if relative == "." || filepath.IsAbs(relative) || escapesDir(relative) {
 		http.NotFound(writer, request)
 		return
 	}
@@ -374,7 +368,7 @@ func (a *app) files(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	withinRoot, err := filepath.Rel(root, target)
-	if err != nil || withinRoot == ".." || strings.HasPrefix(withinRoot, ".."+string(filepath.Separator)) {
+	if err != nil || escapesDir(withinRoot) {
 		http.NotFound(writer, request)
 		return
 	}

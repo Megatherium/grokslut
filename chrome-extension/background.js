@@ -74,6 +74,16 @@ function normalizeDownloadDir(raw) {
   return value;
 }
 
+async function getDownloadDir() {
+  const stored = await chrome.storage.local.get(downloadDirKey);
+  return normalizeDownloadDir(stored[downloadDirKey] || "");
+}
+
+async function clearWaitAlarm() {
+  state.waitingUntil = 0;
+  await chrome.alarms.clear(queueDelayAlarm);
+}
+
 function safeLoopbackBaseURL(raw) {
   try {
     const parsed = new URL(String(raw || defaultAppURL));
@@ -167,10 +177,9 @@ async function processQueue() {
       await saveAndBroadcast();
 
       try {
-        const stored = await chrome.storage.local.get(downloadDirKey);
         const outDir = item.outDir !== undefined
           ? normalizeDownloadDir(item.outDir)
-          : normalizeDownloadDir(stored[downloadDirKey] || "");
+          : await getDownloadDir();
         const baseURL = safeLoopbackBaseURL(item.baseURL);
 
         activeAbort = new AbortController();
@@ -225,8 +234,7 @@ async function processQueue() {
         state.lastMessage = `Waiting ${Math.round(delayMs / 1000)}s before next chat…`;
         await chrome.alarms.create(queueDelayAlarm, { when: state.waitingUntil });
         if (state.paused || state.pending.length === 0) {
-          state.waitingUntil = 0;
-          await chrome.alarms.clear(queueDelayAlarm);
+          await clearWaitAlarm();
         } else {
           scheduledAlarm = true;
           break;
@@ -284,8 +292,7 @@ const messageHandlers = {
     if (rawItems.length === 0) {
       return { ok: false, error: "Select at least one conversation first." };
     }
-    const stored = await chrome.storage.local.get(downloadDirKey);
-    const outDir = normalizeDownloadDir(stored[downloadDirKey] || "");
+    const outDir = await getDownloadDir();
     const existingKeys = new Set(
       [...(state.active ? [state.active] : []), ...state.pending].map(
         (item) => `${item.provider}:${item.format}:${item.outDir || ""}:${item.id}`,
@@ -321,9 +328,8 @@ const messageHandlers = {
     state.pending = state.pending.filter((item) => item.queueId !== queueId);
     state.failed = state.failed.filter((item) => item.queueId !== queueId);
     if (state.pending.length === 0 && !state.active && state.waitingUntil > 0) {
-      state.waitingUntil = 0;
       state.running = false;
-      await chrome.alarms.clear(queueDelayAlarm);
+      await clearWaitAlarm();
     }
     await saveAndBroadcast();
     return { ok: true, state };
@@ -337,19 +343,17 @@ const messageHandlers = {
   },
   async pauseQueue() {
     state.paused = true;
-    state.waitingUntil = 0;
     if (!workerRunning) {
       state.running = false;
     }
-    await chrome.alarms.clear(queueDelayAlarm);
+    await clearWaitAlarm();
     state.lastMessage = state.pending.length ? `Paused (${state.pending.length} remaining).` : "Paused.";
     await saveAndBroadcast();
     return { ok: true, state };
   },
   async resumeQueue() {
     state.paused = false;
-    state.waitingUntil = 0;
-    await chrome.alarms.clear(queueDelayAlarm);
+    await clearWaitAlarm();
     await saveAndBroadcast();
     void processQueue();
     return { ok: true, state };
@@ -359,8 +363,7 @@ const messageHandlers = {
     state.pending = [];
     state.failed = [];
     state.completed = 0;
-    state.waitingUntil = 0;
-    await chrome.alarms.clear(queueDelayAlarm);
+    await clearWaitAlarm();
     if (state.active) {
       activeCancelMode = "clear";
       if (activeAbort) activeAbort.abort();
